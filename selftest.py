@@ -496,8 +496,51 @@ def main(use_api: bool) -> int:
         assert "dte >= 5" in src, "short-DTE guard missing"
         return "guarded"
 
+    print("\n\033[1m9. Launcher / port handling\033[0m")
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("desk_serve", Path(__file__).with_name("serve.py"))
+    _serve = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_serve)
+
+    @check("distinguishes our desk from a stranger on the port")
+    def _():
+        import socket as _s
+        with _s.socket() as sock:
+            sock.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
+            assert _serve.port_busy("127.0.0.1", port), "busy port not detected"
+            assert _serve.desk_identity("127.0.0.1", port) is None, \
+                "a non-desk socket was identified as a desk"
+        return "busy != ours"
+
+    @check("free port reports as free")
+    def _():
+        import socket as _s
+        with _s.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        assert not _serve.port_busy("127.0.0.1", port)
+        return "closed port detected"
+
+    @check("stop_desk refuses to kill a process it does not own")
+    def _():
+        import socket as _s
+        with _s.socket() as sock:
+            sock.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
+            ok, msg = _serve.stop_desk("127.0.0.1", port, timeout=1.0)
+            assert not ok, "it agreed to kill a foreign process!"
+            assert "not an Alpaca desk" in msg, msg
+            # and the socket must still be usable
+            sock.getsockname()
+        return "refused"
+
     if use_api:
-        print("\n\033[1m9. HTTP API (server must be running)\033[0m")
+        print("\n\033[1m10. HTTP API (server must be running)\033[0m")
         import urllib.error
         import urllib.request
         B = "http://127.0.0.1:8787"

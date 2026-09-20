@@ -12,6 +12,19 @@ python serve.py --open
 
 Opens on <http://127.0.0.1:8787>.
 
+If the port is already taken, the launcher tells you which case it is rather
+than dying with a bind traceback:
+
+```bash
+python serve.py --status     # what is on this port?
+python serve.py --restart    # stop our desk and start fresh
+python serve.py --stop       # just stop it
+python serve.py --port 8788  # run a second desk alongside
+```
+
+`--stop` refuses to kill anything that is not an Alpaca desk, so it can never
+take down an unrelated service that happens to hold the port.
+
 ## Analytics
 
 **Structure scorecard** (`/api/score`, `hermes trade.ai score`) — everything needed
