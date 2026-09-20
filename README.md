@@ -61,6 +61,22 @@ Closed trades are reconstructed **FIFO from the fill history**, because the
 broker reports fills, not round trips. Long and short lots are tracked
 separately per symbol.
 
+## Picking contracts
+
+Two ways to build a ticket:
+
+**Strategy mode** — choose one of the 30 presets and click strikes to fill its
+slots. The leg types come from the strategy.
+
+**Custom mode** — choose *Custom* and click any call or put directly. Each click
+cycles that contract **BUY → SELL → clear**, and you can set a per-leg ratio. Up
+to 4 legs, one underlying.
+
+Custom mode exists because the chain's cells originally carried only a *strike*,
+so clicking a put on a call strategy silently gave you the call. Cells now carry
+the contract symbol, and in custom mode the thing you clicked is the thing you
+get.
+
 ## Autocomplete
 
 The symbol and strategy boxes complete as you type: `↑↓` to move, `Tab` to

@@ -55,6 +55,7 @@ const S = {
   expirations: [], pickedExps: [], chain: null, spot: null,
   strikes: [], activeSlot: 0, fields: 'quote', width: 12,
   preview: null, busy: false,
+  custom: false, customLegs: [],
 };
 
 
@@ -194,13 +195,18 @@ async function boot() {
     input: '#stratIn', list: '#stratList',
     fetch: async q => {
       q = q.trim().toLowerCase();
-      return S.strategies
+      const custom = { value: 'Custom — pick any contracts', id: 'custom',
+                       label: 'Custom — pick any contracts',
+                       detail: 'click calls or puts directly; each click cycles buy → sell → clear',
+                       tag: 'free' };
+      const list = S.strategies
         .filter(st => !q || st.name.toLowerCase().includes(q) || st.id.includes(q) ||
                       st.group.toLowerCase().includes(q) || st.outlook.includes(q))
         .slice(0, 14)
         .map(st => ({ value: st.name, id: st.id, label: st.name,
                       detail: `${st.group} · ${st.outlook} · ${st.net}`,
                       tag: st.risk === 'undefined' ? '⚠' : `${st.strikes_needed}k` }));
+      return (!q || 'custom'.includes(q)) ? [custom, ...list] : list;
     },
     onPick: it => { if (it.id) setStrategy(it.id); },
   });
@@ -210,7 +216,7 @@ async function boot() {
     $$('#fieldSeg button').forEach(x => x.classList.toggle('on', x === b));
     S.fields = b.dataset.f; renderChain();
   });
-  $('#clearSel').onclick = () => { S.strikes = []; S.activeSlot = 0; S.preview = null;
+  $('#clearSel').onclick = () => { S.strikes = []; S.customLegs = []; S.activeSlot = 0; S.preview = null;
     renderSlots(); renderChain(); $('#analysis').innerHTML = '<div class="empty">Pick contracts, then Preview.</div>'; };
   $('#previewBtn').onclick = doPreview;
   $('#sendBtn').onclick = doSend;
@@ -272,6 +278,18 @@ function buildStrategySelect() {
 }
 
 function setStrategy(id) {
+  if (id === 'custom') {
+    S.custom = true; S.strategy = null; S.strikes = []; S.preview = null; S.score = null;
+    $('#stratIn').value = 'Custom — pick any contracts';
+    $('#stratHint').innerHTML =
+      '<b>Custom</b> — click any call or put in the chain to add it as a leg. ' +
+      'Each click cycles <b class="up">BUY</b> → <b class="down">SELL</b> → clear. ' +
+      '<span class="dim">Up to 4 legs, one underlying. Set a per-leg ratio in the ticket.</span>';
+    renderSlots(); renderChain();
+    $('#analysis').innerHTML = '<div class="empty">Pick contracts, then Preview.</div>';
+    return;
+  }
+  S.custom = false; S.customLegs = [];
   S.strategy = S.strategies.find(s => s.id === id) || null;
   if (!S.strategy) return;
   $('#stratSel').value = id;
@@ -386,6 +404,44 @@ function legsForRank(rank) {
 
 function renderSlots() {
   const box = $('#slots'); box.innerHTML = '';
+
+  if (S.custom) {
+    if (!S.customLegs.length) {
+      box.innerHTML = `<div class="empty" style="padding:16px">
+        Click any call or put in the chain to add it.<br>
+        <span class="dim">Each click cycles that contract:
+        <b class="up">BUY</b> → <b class="down">SELL</b> → clear.</span></div>`;
+    } else {
+      const sorted = [...S.customLegs].sort((a, b) => a.symbol.localeCompare(b.symbol));
+      box.innerHTML = sorted.map(l => {
+        const occ = l.symbol.match(/^([A-Z]+)(\d{6})([CP])(\d{8})$/);
+        const strike = occ ? (parseInt(occ[4], 10) / 1000).toFixed(2) : '';
+        const exp = occ ? `20${occ[2].slice(0, 2)}-${occ[2].slice(2, 4)}-${occ[2].slice(4, 6)}` : '';
+        return `<div class="slot filled">
+          <span class="tag ${l.side}">${l.side.toUpperCase()}</span>
+          <span style="flex:1">
+            <b>${strike} ${l.type}</b>
+            <span class="dim" style="font-size:11px"> ${exp}</span>
+            <br><span class="dim mono" style="font-size:10px">${l.symbol}</span>
+          </span>
+          <input type="number" min="1" max="100" value="${l.ratio}" data-ratio="${l.symbol}"
+                 title="leg ratio" style="width:54px">
+          <button class="btn sm" data-drop="${l.symbol}" title="remove">✕</button>
+        </div>`;
+      }).join('');
+      $$('[data-drop]', box).forEach(b => b.onclick = () => {
+        S.customLegs = S.customLegs.filter(l => l.symbol !== b.dataset.drop);
+        S.preview = null; renderSlots(); renderChain();
+      });
+      $$('[data-ratio]', box).forEach(inp => inp.onchange = () =>
+        setLegRatio(inp.dataset.ratio, parseInt(inp.value, 10)));
+    }
+    const ready = S.customLegs.length > 0;
+    $('#previewBtn').disabled = !ready;
+    $('#sendBtn').disabled = !(ready && S.preview);
+    return;
+  }
+
   if (!S.strategy) return;
   const sorted = [...S.strikes].sort((a, b) => a - b);
   for (let i = 0; i < S.strategy.strikes_needed; i++) {
@@ -404,6 +460,31 @@ function renderSlots() {
                 S.pickedExps.length === S.strategy.expiries_needed;
   $('#previewBtn').disabled = !ready;
   $('#sendBtn').disabled = !(ready && S.preview);
+}
+
+// One click cycles a contract: unselected -> BUY -> SELL -> unselected.
+function cycleContract(symbol, type) {
+  const i = S.customLegs.findIndex(l => l.symbol === symbol);
+  if (i < 0) {
+    if (S.customLegs.length >= 4) {
+      toast('Alpaca allows at most 4 legs. Clear one first.', 'err');
+      return;
+    }
+    S.customLegs.push({ symbol, side: 'buy', ratio: 1, type });
+  } else if (S.customLegs[i].side === 'buy') {
+    S.customLegs[i].side = 'sell';
+  } else {
+    S.customLegs.splice(i, 1);
+  }
+  S.preview = null; S.score = null;
+  $('#sendBtn').disabled = true;
+  renderSlots(); renderChain();
+}
+
+function setLegRatio(symbol, ratio) {
+  const l = S.customLegs.find(x => x.symbol === symbol);
+  if (l) { l.ratio = Math.max(1, Math.min(100, ratio | 0)); S.preview = null;
+           $('#sendBtn').disabled = true; renderSlots(); }
 }
 
 function assignStrike(k) {
@@ -475,12 +556,23 @@ function renderChain() {
   const cellsFor = (leg, side, row) => F.map(([key, , dp]) => {
     const v = leg ? leg[key] : null;
     const itm = side === 'c' ? row.itm_call : row.itm_put;
-    const mk = marks.get(row.strike);
     const type = side === 'c' ? 'call' : 'put';
-    const selCls = mk ? (mk[type] === 'buy' ? ' selb' : mk[type] === 'sell' ? ' sels' : mk.any ? ' sel' : '') : '';
-    const val = key === 'iv' || key === 'spread_pct' ? fmt(v, dp) : fmt(v, dp);
+    let selCls = '';
+    if (S.custom) {
+      // In custom mode the selection is per CONTRACT, so the highlight follows
+      // the exact cell that was clicked rather than the whole strike row.
+      const picked = leg && S.customLegs.find(l => l.symbol === leg.symbol);
+      selCls = picked ? (picked.side === 'buy' ? ' selb' : ' sels') : '';
+    } else {
+      const mk = marks.get(row.strike);
+      selCls = mk ? (mk[type] === 'buy' ? ' selb' : mk[type] === 'sell' ? ' sels'
+                    : mk.any ? ' sel' : '') : '';
+    }
+    const val = fmt(v, dp);
     const colored = key === 'delta' || key === 'theta' ? cls(v) : '';
-    return `<td class="${side}${itm ? ' itm' : ''}${selCls} ${colored}" data-k="${row.strike}">${val}</td>`;
+    const sym = leg ? leg.symbol : '';
+    return `<td class="${side}${itm ? ' itm' : ''}${selCls} ${colored}"` +
+           ` data-k="${row.strike}" data-sym="${sym}" data-type="${type}">${val}</td>`;
   }).join('');
 
   const body = S.chain.rows.map(r => `<tr class="${r.is_atm ? 'atm' : ''}">
@@ -490,22 +582,36 @@ function renderChain() {
     </tr>`).join('');
 
   t.innerHTML = cols + head + '<tbody>' + body + '</tbody>';
-  $$('#chainTbl td[data-k]').forEach(td =>
-    td.onclick = () => assignStrike(parseFloat(td.dataset.k)));
+  $$('#chainTbl td[data-k]').forEach(td => {
+    td.onclick = () => {
+      if (S.custom) {
+        // The strike column has no contract of its own; ignore it here.
+        if (td.dataset.sym) cycleContract(td.dataset.sym, td.dataset.type);
+      } else {
+        assignStrike(parseFloat(td.dataset.k));
+      }
+    };
+    if (S.custom && td.dataset.sym) {
+      td.title = 'click: buy → sell → clear';
+    }
+  });
 }
 
 // ---------------------------------------------------------------- preview --
 async function doPreview() {
-  if (!S.strategy || S.busy) return;
+  if (S.busy) return;
+  if (!S.custom && !S.strategy) return;
+  if (S.custom && !S.customLegs.length) return;
   S.busy = true; $('#previewBtn').disabled = true;
   $('#analysis').innerHTML = '<div class="empty"><span class="spin"></span> pricing…</div>';
   try {
-    const body = {
-      strategy: S.strategy.id, symbol: S.symbol,
-      strikes: [...S.strikes].sort((a, b) => a - b),
-      expirations: [...S.pickedExps].sort(),
-      qty: +$('#qtyIn').value || 1,
-    };
+    const body = S.custom
+      ? { legs: S.customLegs.map(l => ({ symbol: l.symbol, side: l.side, ratio: l.ratio })),
+          qty: +$('#qtyIn').value || 1 }
+      : { strategy: S.strategy.id, symbol: S.symbol,
+          strikes: [...S.strikes].sort((a, b) => a - b),
+          expirations: [...S.pickedExps].sort(),
+          qty: +$('#qtyIn').value || 1 };
     S.preview = await api('/api/preview', { method: 'POST', body });
     renderAnalysis(S.preview);
     api('/api/score', { method: 'POST', body })
@@ -755,11 +861,13 @@ async function doSend() {
 
   $('#sendBtn').disabled = true;
   try {
+    const base = S.custom
+      ? { legs: S.customLegs.map(l => ({ symbol: l.symbol, side: l.side, ratio: l.ratio })) }
+      : { strategy: p.strategy.id, symbol: p.underlying.symbol,
+          strikes: [...S.strikes].sort((x, y) => x - y),
+          expirations: [...S.pickedExps].sort() };
     const res = await api('/api/order', { method: 'POST', body: {
-      strategy: p.strategy.id, symbol: p.underlying.symbol,
-      strikes: [...S.strikes].sort((x, y) => x - y),
-      expirations: [...S.pickedExps].sort(),
-      qty, order_type: otype, limit_price: lim,
+      ...base, qty, order_type: otype, limit_price: lim,
       tif: $('#tifSel').value, intent: $('#intentSel').value, confirm: true,
     }});
     if (res.queued_for_next_open) {
@@ -769,8 +877,8 @@ async function doSend() {
         : 'the next session';
       await authorize('Market order queued',
         `<div class="ok-box"><b>MARKET ORDER PLACED — ${side}</b></div>
-         <p>The market is closed, so this was sent as a <b>market order</b> and
-            will execute at the next open (${when}).</p>
+         <p>The market is closed, so this was queued as a <b>marketable limit</b>
+            and will execute at the next open (${when}).</p>
          <div class="auth-row"><span class="s">${res.symbol || p.underlying.symbol}</span>
            <span>${fmt(res.qty, 0)} × ${p.strategy.name}</span></div>
          <p class="dim">Order ${res.id}<br>status ${res.status}</p>`,
@@ -927,8 +1035,8 @@ async function closeOne(symbol) {
         : 'the next open';
       await authorize('Market order queued',
         `<div class="ok-box"><b>MARKET ORDER PLACED — CLOSE</b></div>
-         <p>The market is closed, so this close was sent as a <b>market order</b>
-            and will execute at the next open (${when}).</p>
+         <p>The market is closed, so this close was queued as a <b>marketable
+            limit</b> and will execute at the next open (${when}).</p>
          <div class="auth-row"><span class="s">${symbol}</span><span>${r.status}</span></div>`,
         'OK');
       toast(`Close queued for next open — ${symbol}`, 'ok', 9000);

@@ -660,6 +660,41 @@ def main(use_api: bool) -> int:
                         B + "/api/order/" + oid, method="DELETE"), timeout=20).read()
             return f"queued @ {d['limit_price']}, then cancelled"
 
+        @check("hand-picked PUT legs stay puts")
+        def _():
+            # The bug this guards: chain cells carried only a strike, so clicking
+            # a put handed you the corresponding call.
+            c = chain.chain(SYM, exp, strikes=6)
+            rows = [r for r in c["rows"] if r["put"] and r["call"]]
+            assert len(rows) >= 2, "need two rows with both sides"
+            lo, hi = rows[0], rows[1]
+            code, d = post("/api/preview", {"legs": [
+                {"symbol": hi["put"]["symbol"], "side": "sell", "ratio": 1},
+                {"symbol": lo["put"]["symbol"], "side": "buy", "ratio": 1}], "qty": 1})
+            assert code == 200, d
+            types = {l["type"] for l in d["legs"]}
+            assert types == {"put"}, f"expected only puts, got {types}"
+            sides = {(l["side"], l["strike"]) for l in d["legs"]}
+            assert ("sell", hi["strike"]) in sides, sides
+            assert ("buy", lo["strike"]) in sides, sides
+            return f"2 puts, sides preserved ({d['analytics']['direction']})"
+
+        @check("explicit legs reject a mixed underlying")
+        def _():
+            code, d = post("/api/preview", {"legs": [
+                {"symbol": "SPY260928P00760000", "side": "buy", "ratio": 1},
+                {"symbol": "QQQ260928P00500000", "side": "sell", "ratio": 1}], "qty": 1})
+            assert code == 400, f"accepted a mixed-underlying combo: {d}"
+            return "rejected"
+
+        @check("explicit legs reject a duplicate contract")
+        def _():
+            code, d = post("/api/preview", {"legs": [
+                {"symbol": "SPY260928P00760000", "side": "buy", "ratio": 1},
+                {"symbol": "SPY260928P00760000", "side": "sell", "ratio": 1}], "qty": 1})
+            assert code == 400, f"accepted a duplicate contract: {d}"
+            return "rejected"
+
         @check("order audit records attribution")
         def _():
             with urllib.request.urlopen(B + "/api/orders/audit?limit=20", timeout=15) as f:

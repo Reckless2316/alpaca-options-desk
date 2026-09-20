@@ -250,6 +250,73 @@ def build_legs(strategy_id: str, root: str, strikes: list[float], expirations: l
     return built
 
 
+def build_legs_explicit(specs: list[dict]) -> list[BuiltLeg]:
+    """Build legs from contracts the user picked directly.
+
+    The preconfigured strategies derive each leg's type from the strategy, which
+    is why clicking a put could previously hand you the corresponding call.
+    Here the contract IS the input: its OCC symbol carries the type, strike and
+    expiration, and the side comes from the click.
+    """
+    if not specs:
+        raise OrderError("No legs selected.")
+    if len(specs) > 4:
+        raise OrderError("Alpaca supports at most 4 legs per order.")
+
+    built: list[BuiltLeg] = []
+    for spec in specs:
+        sym = str(spec.get("symbol", "")).strip().upper()
+        occ = chain_mod.parse_occ(sym)
+        if occ is None:
+            raise OrderError(f"'{sym}' is not a valid option symbol.")
+        side = str(spec.get("side", "buy")).lower()
+        if side not in ("buy", "sell"):
+            raise OrderError(f"Leg side must be buy or sell, got '{side}'.")
+        try:
+            ratio = int(spec.get("ratio", 1) or 1)
+        except (TypeError, ValueError):
+            raise OrderError(f"Leg ratio for {sym} must be a whole number.") from None
+        if ratio < 1:
+            raise OrderError(f"Leg ratio for {sym} must be at least 1.")
+        built.append(BuiltLeg(symbol=sym, type=occ.type, side=side, ratio=ratio,
+                              strike=occ.strike, expiration=occ.expiration.isoformat()))
+
+    if len({l.symbol for l in built}) != len(built):
+        raise OrderError("The same contract appears twice. Combine them into one leg.")
+    roots = {chain_mod.parse_occ(l.symbol).root for l in built}
+    if len(roots) > 1:
+        raise OrderError(f"All legs must share an underlying (got {', '.join(sorted(roots))}).")
+    if len(built) > 1:
+        ratios = [l.ratio for l in built]
+        if reduce(gcd, ratios) != 1:
+            raise OrderError("Leg ratios must reduce to lowest terms (GCD of 1).")
+
+    return sorted(built, key=lambda l: (l.expiration, l.type, l.strike))
+
+
+def describe_custom(legs: list[BuiltLeg]) -> dict:
+    """A strategy-shaped summary for a hand-built combination.
+
+    The rest of the pipeline expects a strategy dict; rather than pretending a
+    custom set matches a named strategy, this reports what is actually true of
+    it -- how many legs, and whether the risk is capped.
+    """
+    n = len(legs)
+    naked_call = any(l.side == "sell" and l.type == "call" for l in legs) and not any(
+        l.side == "buy" and l.type == "call" and
+        l.strike >= max(x.strike for x in legs if x.side == "sell" and x.type == "call")
+        for l in legs)
+    return {
+        "id": "custom", "name": f"Custom ({n} leg{'s' if n != 1 else ''})",
+        "group": "Custom", "outlook": "—",
+        "net": "—", "risk": "undefined" if naked_call else "defined",
+        "description": "Hand-picked contracts.",
+        "strikes_needed": n, "expiries_needed": len({l.expiration for l in legs}),
+        "legs": [{"type": l.type, "side": l.side, "ratio": l.ratio,
+                  "strike_rank": 0, "expiry_rank": 0} for l in legs],
+    }
+
+
 def price_legs(legs: list[BuiltLeg], *, marketable: bool = True) -> list[BuiltLeg]:
     """Attach live quotes. ``marketable`` costs buys at the ask and sells at the bid."""
     quotes = chain_mod.quotes_for([l.symbol for l in legs])
@@ -372,18 +439,27 @@ def _curve_grid(legs, spot_price, hi) -> list[float]:
 
 
 def preview(strategy_id: str, root: str, strikes: list[float],
-            expirations: list[str], qty: int = 1) -> dict:
-    strat = strategies.get(strategy_id)
-    legs = price_legs(build_legs(strategy_id, root, strikes, expirations))
+            expirations: list[str], qty: int = 1,
+            explicit_legs: list[dict] | None = None) -> dict:
+    if explicit_legs:
+        legs = price_legs(build_legs_explicit(explicit_legs))
+        strat_dict = describe_custom(legs)
+        root = chain_mod.parse_occ(legs[0].symbol).root
+        strat = None
+    else:
+        strat = strategies.get(strategy_id)
+        strat_dict = strat.to_dict()
+        legs = price_legs(build_legs(strategy_id, root, strikes, expirations))
     px = chain_mod.spot(root)
     an = analyze(legs, qty, px["price"])
 
     warnings = []
-    if strat.risk == "undefined":
+    if strat_dict["risk"] == "undefined":
         warnings.append(
-            f"{strat.name} carries undefined risk. Losses are not capped by the position itself."
+            f"{strat_dict['name']} carries undefined risk. Losses are not capped "
+            f"by the position itself."
         )
-    if len(legs) > 1 and any(l.side == "sell" for l in legs) and strat.risk == "undefined":
+    if len(legs) > 1 and any(l.side == "sell" for l in legs) and strat_dict["risk"] == "undefined":
         warnings.append(
             "Alpaca rejects multi-leg orders containing uncovered short legs. "
             "This may need to be submitted as separate single-leg orders."
@@ -394,11 +470,12 @@ def preview(strategy_id: str, root: str, strikes: list[float],
         elif l.mid and (l.ask - l.bid) / l.mid > 0.25:
             warnings.append(f"{l.symbol} spread is {(l.ask - l.bid) / l.mid * 100:.0f}% of mid — illiquid.")
     if not clock()["is_open"]:
-        warnings.append("Market is closed — an order sent now becomes a MARKET "
-                        "order queued for the next open, not this limit price.")
+        warnings.append("Market is closed — an order sent now is queued as a "
+                        "marketable limit and executes at the next open. "
+                        "(Alpaca refuses options market orders outside hours.)")
 
     return {
-        "strategy": strat.to_dict(),
+        "strategy": strat_dict,
         "underlying": px,
         "qty": qty,
         "legs": [l.to_dict() for l in legs],

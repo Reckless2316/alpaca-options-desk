@@ -96,12 +96,23 @@ def get_strategies():
 
 # ---------------------------------------------------------------- ticket --
 
-class PreviewBody(BaseModel):
-    strategy: str
+class LegSpec(BaseModel):
     symbol: str
-    strikes: list[float]
-    expirations: list[str]
+    side: str
+    ratio: int = Field(default=1, ge=1, le=100)
+
+
+class PreviewBody(BaseModel):
+    # Either a preconfigured strategy + strikes, or hand-picked legs.
+    strategy: str = ""
+    symbol: str = ""
+    strikes: list[float] = Field(default_factory=list)
+    expirations: list[str] = Field(default_factory=list)
+    legs: list[LegSpec] | None = None
     qty: int = Field(default=1, ge=1, le=1000)
+
+    def leg_specs(self) -> list[dict] | None:
+        return [l.model_dump() for l in self.legs] if self.legs else None
 
 
 class OrderBody(PreviewBody):
@@ -118,7 +129,7 @@ class OrderBody(PreviewBody):
 @app.post("/api/preview")
 def post_preview(body: PreviewBody):
     return _guard(orders.preview, body.strategy, body.symbol.upper(),
-                  body.strikes, body.expirations, body.qty)
+                  body.strikes, body.expirations, body.qty, body.leg_specs())
 
 
 @app.post("/api/order")
@@ -143,8 +154,12 @@ def post_order(body: OrderBody):
         body.order_type = "limit"
         body.tif = "day"
         queued = True
-    legs = _guard(orders.build_legs, body.strategy, body.symbol.upper(),
-                  body.strikes, body.expirations)
+    specs = body.leg_specs()
+    if specs:
+        legs = _guard(orders.build_legs_explicit, specs)
+    else:
+        legs = _guard(orders.build_legs, body.strategy, body.symbol.upper(),
+                      body.strikes, body.expirations)
     _guard(orders.price_legs, legs)
 
     if queued:
@@ -156,17 +171,20 @@ def post_order(body: OrderBody):
         body.limit_price = round(abs(net) * (buf if net > 0 else 1 / buf), 2) or 0.01
     req = _guard(orders.build_order, legs, body.qty, order_type=body.order_type,
                  limit_price=body.limit_price, tif=body.tif, intent=body.intent)
-    strat = strategies.get(body.strategy)
+    strat_dict = (orders.describe_custom(legs) if specs
+                  else strategies.get(body.strategy).to_dict())
     try:
         equity = orders.account().get("equity")
     except Exception:
         equity = None          # rules fall back to their absolute ceilings
     risk_ctx = {
-        "symbol": body.symbol.upper(), "qty": body.qty, "equity": equity,
+        "symbol": (chain_mod.parse_occ(legs[0].symbol).root if specs
+                   else body.symbol.upper()),
+        "qty": body.qty, "equity": equity,
         "legs": [l.to_dict() for l in legs],
         "analytics": orders.analyze(legs, body.qty,
                                     chain_mod.spot(body.symbol.upper())["price"]),
-        "strategy": strat.to_dict(),
+        "strategy": strat_dict,
     }
     result = _guard(orders.submit, req, confirm=True, intent=body.intent,
                     source=body.source, risk_context=risk_ctx)
@@ -337,7 +355,7 @@ def get_vol(symbol: str):
 def post_score(body: PreviewBody):
     """Full viability scorecard for a proposed structure. Places nothing."""
     pv = _guard(orders.preview, body.strategy, body.symbol.upper(),
-                body.strikes, body.expirations, body.qty)
+                body.strikes, body.expirations, body.qty, body.leg_specs())
     eq = None
     try:
         eq = orders.account().get("equity")
