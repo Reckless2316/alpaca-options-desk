@@ -1,0 +1,9 @@
+{
+  "max_contracts_per_order": 10,
+  "max_net_debit": 2500,
+  "max_defined_risk": 5000,
+  "symbol_allowlist": [],
+  "block_undefined_risk_live": true,
+  "max_spread_pct_of_mid": 40,
+  "require_two_sided_market": true
+}

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alpaca Options Desk</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>📈</text></svg>">
+</head>
+<body>
+
+<header>
+  <span class="brand">Alpaca Options Desk</span>
+  <span class="badge" id="modeBadge">…</span>
+  <span class="badge closed" id="clockBadge">market …</span>
+  <span class="badge closed" id="gateBadge" title="Trading gates">gates …</span>
+  <button class="icon-btn kill" id="killBtn" title="Kill live trading now">KILL</button>
+  <div class="stats" id="acctStats"></div>
+  <button class="icon-btn" id="themeBtn" title="Toggle theme">◐</button>
+  <button class="icon-btn" id="refreshBtn" title="Refresh (r)">↻</button>
+</header>
+
+<nav class="tabs">
+  <button data-view="trade" class="on">Trade</button>
+  <button data-view="positions">Positions <span class="dim" id="posCount"></span></button>
+  <button data-view="orders">Orders <span class="dim" id="ordCount"></span></button>
+  <button data-view="analytics">Analytics</button>
+  <button data-view="safety">Safety <span class="dim" id="safetyDot"></span></button>
+  <button data-view="plugins">Plugins <span class="dim" id="plugCount"></span></button>
+</nav>
+
+<main>
+
+<!-- ============================ TRADE ============================ -->
+<section class="view on" id="view-trade">
+
+  <div class="panel">
+    <h3>Chain
+      <div class="right">
+        <span class="mono" id="spotBox"></span>
+        <span id="chainSpin"></span>
+      </div>
+    </h3>
+    <div class="pad">
+      <div class="row">
+        <div class="fld">Symbol
+          <div class="ac" id="symAc">
+            <input id="symIn" value="SPY" size="9" style="text-transform:uppercase"
+                   autocomplete="off" spellcheck="false" placeholder="ticker">
+            <div class="ac-list" id="symList"></div>
+          </div>
+        </div>
+        <div class="fld">Strategy
+          <div class="ac" id="stratAc" style="min-width:250px">
+            <input id="stratIn" autocomplete="off" spellcheck="false"
+                   placeholder="type to filter · ↑↓ · Tab">
+            <div class="ac-list" id="stratList"></div>
+          </div>
+          <select id="stratSel" hidden></select>
+        </div>
+        <label class="fld">Qty
+          <input type="number" id="qtyIn" value="1" min="1" max="1000">
+        </label>
+        <label class="fld">Strike window
+          <select id="widthSel">
+            <option value="6">±6 strikes</option>
+            <option value="12" selected>±12 strikes</option>
+            <option value="20">±20 strikes</option>
+            <option value="40">±40 strikes</option>
+          </select>
+        </label>
+        <div class="fld" style="gap:5px">Fields
+          <div class="seg" id="fieldSeg">
+            <button data-f="quote" class="on">Quote</button>
+            <button data-f="greeks">Greeks</button>
+            <button data-f="all">All</button>
+          </div>
+        </div>
+      </div>
+      <p class="dim" id="stratHint" style="margin:10px 0 0"></p>
+    </div>
+
+    <div class="pad" style="padding-top:0">
+      <div class="chips" id="expChips"></div>
+    </div>
+
+    <div class="chain-legend">
+      <span><b class="up">CALLS</b> left</span><span><b class="down">PUTS</b> right</span>
+      <span>shaded = in the money</span><span>click a cell to assign it to the highlighted leg slot</span>
+    </div>
+    <div class="chain-wrap"><table class="chain" id="chainTbl"></table></div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <h3>Ticket <div class="right"><button class="btn sm" id="clearSel">Clear</button></div></h3>
+      <div class="pad">
+        <div id="slots"></div>
+        <div class="row" style="margin-top:12px">
+          <label class="fld">Order type
+            <select id="otypeSel"><option value="limit">Limit</option><option value="market">Market</option></select>
+          </label>
+          <label class="fld">Net limit
+            <input type="number" id="limitIn" step="0.01" placeholder="auto">
+          </label>
+          <label class="fld">TIF
+            <select id="tifSel"><option value="day">Day</option><option value="gtc">GTC</option></select>
+          </label>
+          <label class="fld">Intent
+            <select id="intentSel"><option value="open">Open</option><option value="close">Close</option></select>
+          </label>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary" id="previewBtn" disabled>Preview</button>
+          <button class="btn danger" id="sendBtn" disabled>Send order…</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>Analysis</h3>
+      <div class="pad" id="analysis"><div class="empty">Pick contracts, then Preview.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ========================== POSITIONS ========================== -->
+<section class="view" id="view-positions">
+  <div class="panel">
+    <h3>Portfolio
+      <div class="right"><span class="mono" id="posTotals"></span></div>
+    </h3>
+    <div class="pad">
+      <div class="row">
+        <label class="fld">Group by
+          <select id="posGroup">
+            <option value="none">Flat list</option>
+            <option value="underlying" selected>Underlying</option>
+            <option value="expiration">Expiration</option>
+          </select>
+        </label>
+        <label class="fld">Show
+          <select id="posFilter">
+            <option value="all">Everything</option>
+            <option value="options">Options only</option>
+            <option value="equity">Equity only</option>
+            <option value="winners">Winners</option>
+            <option value="losers">Losers</option>
+          </select>
+        </label>
+        <label class="fld">Sort
+          <select id="posSort">
+            <option value="symbol">Symbol</option>
+            <option value="pl">P/L</option>
+            <option value="value">Market value</option>
+            <option value="dte">Days to expiry</option>
+          </select>
+        </label>
+        <div style="margin-left:auto;display:flex;gap:8px;align-items:flex-end">
+          <button class="btn sm" id="posRefresh">Refresh</button>
+          <button class="btn sm" id="closeSelected" disabled>Close selected</button>
+          <button class="btn sm danger" id="flattenBtn">⚠ FLATTEN ALL</button>
+        </div>
+      </div>
+    </div>
+    <div id="posBox"><div class="empty">Loading…</div></div>
+  </div>
+</section>
+
+<!-- =========================== ORDERS ============================ -->
+<section class="view" id="view-orders">
+  <div class="panel">
+    <h3>Orders
+      <div class="right">
+        <select id="ordStatus" class="sm">
+          <option value="all">All</option><option value="open">Open</option><option value="closed">Closed</option>
+        </select>
+        <button class="btn sm danger" id="cancelAllBtn">Cancel all open</button>
+      </div>
+    </h3>
+    <div id="ordBox"><div class="empty">Loading…</div></div>
+  </div>
+</section>
+
+<!-- ========================= ANALYTICS =========================== -->
+<section class="view" id="view-analytics">
+  <div class="panel">
+    <h3>Performance
+      <div class="right">
+        <select id="anPeriod">
+          <option value="1W">1 week</option>
+          <option value="1M" selected>1 month</option>
+          <option value="3M">3 months</option>
+          <option value="1Y">1 year</option>
+        </select>
+        <button class="btn sm" id="anRefresh">Refresh</button>
+      </div>
+    </h3>
+    <div id="kpiBox" class="pad"><div class="empty">Loading…</div></div>
+  </div>
+  <div class="panel">
+    <h3>Equity curve &amp; drawdown</h3>
+    <div class="pad" id="curveBox"><div class="empty">Loading…</div></div>
+  </div>
+  <div class="grid2">
+    <div class="panel">
+      <h3>Portfolio greeks</h3>
+      <div class="pad" id="pgreeksBox"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="panel">
+      <h3>Exposure by underlying</h3>
+      <div id="concBox"><div class="empty">Loading…</div></div>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>Closed trades <span class="dim" id="tradeCount"></span></h3>
+    <div id="tradesBox"><div class="empty">Loading…</div></div>
+  </div>
+</section>
+
+<!-- =========================== SAFETY ============================ -->
+<section class="view" id="view-safety">
+  <div class="grid2">
+    <div class="panel">
+      <h3>Trading gates</h3>
+      <div class="pad" id="gatePanel"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="panel">
+      <h3>Remote kill paths</h3>
+      <div class="pad" id="ksPanel"><div class="empty">Loading…</div></div>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>Gate audit log</h3>
+    <div id="auditBox"><div class="empty">Loading…</div></div>
+  </div>
+</section>
+
+<!-- =========================== PLUGINS =========================== -->
+<section class="view" id="view-plugins">
+  <div class="panel">
+    <h3>Installed plugins
+      <div class="right"><button class="btn sm" id="plugReload">Reload</button></div>
+    </h3>
+    <div id="plugBox"><div class="empty">Loading…</div></div>
+  </div>
+</section>
+
+</main>
+
+<div class="modal-bg" id="modalBg">
+  <div class="modal">
+    <h3 id="mTitle">Confirm</h3>
+    <div class="body" id="mBody"></div>
+    <div class="foot">
+      <button class="btn" id="mCancel">Cancel</button>
+      <button class="btn danger" id="mOk">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="authBg">
+  <div class="modal auth">
+    <h3 id="aTitle">Final authorization</h3>
+    <div class="body" id="aBody"></div>
+    <div class="foot">
+      <button class="btn big" id="aCancel">✕ &nbsp;CANCEL</button>
+      <button class="btn danger big" id="aExec">⚡ &nbsp;EXECUTE</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

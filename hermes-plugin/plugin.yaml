@@ -1,0 +1,26 @@
+name: trade-ai
+version: 1.0.0
+description: "Alpaca Options Desk bridge — chains, multi-leg design, risk analytics, positions and a two-gate live kill switch. Exposes `hermes trade.ai` plus agent tools."
+author: Reckless2316
+license: MIT
+requires_hermes: ">=0.21"
+tags: [trading, options, finance, dashboard]
+enabled: true
+
+provides_tools:
+  - trade_status
+  - trade_chain
+  - trade_strategies
+  - trade_preview
+  - trade_place
+  - trade_positions
+  - trade_orders
+  - trade_close
+  - trade_flatten
+  - trade_kill
+  - trade_gate
+  - trade_score
+  - trade_portfolio
+  - trade_trades
+  - trade_symbols
+provides_hooks: []

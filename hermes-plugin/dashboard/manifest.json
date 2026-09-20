@@ -1,0 +1,10 @@
+{
+  "name": "trade-ai",
+  "label": "Trading Desk",
+  "description": "Alpaca options desk — chains, multi-leg builder, positions and the live kill switch",
+  "icon": "TrendingUp",
+  "version": "1.0.0",
+  "tab": { "path": "/trade-ai", "position": "after:sessions" },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
