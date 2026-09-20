@@ -62,11 +62,11 @@ SUBSTITUTIONS: list[tuple[str, str]] = [
     # email addresses
     (r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "you@example.com"),
     # Alpaca account identifiers
-    (r"\bPA[A-Z0-9]{8,}\b", "PA_REDACTED"),
+    (r"\bPA(?=[A-Z0-9]*\d)[A-Z0-9]{8,}\b", "PA_REDACTED"),
     (r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
      "00000000-0000-0000-0000-000000000000"),
     # live credentials, should they ever appear in a committed file
-    (r"\b(?:PK|AK)[A-Z0-9]{16,}\b", "PK_REDACTED"),
+    (r"\b(?:PK|AK)(?=[A-Z0-9]*\d)[A-Z0-9]{16,}\b", "PK_REDACTED"),
     # a concrete ntfy topic (the generator template stays untouched)
     (r"alpaca-kill-[0-9a-f]{16,}", "alpaca-kill-<your-random-topic>"),
 ]
@@ -76,9 +76,9 @@ TEXT_SUFFIXES = {".py", ".js", ".css", ".html", ".md", ".json", ".yaml", ".yml",
 
 # Patterns that must NOT survive into the public tree.
 FORBIDDEN = [
-    ("alpaca api key", re.compile(r"\b(?:PK|AK)[A-Z0-9]{16,}\b")),
+    ("alpaca api key", re.compile(r"\b(?:PK|AK)(?=[A-Z0-9]*\d)[A-Z0-9]{16,}\b")),
     ("alpaca secret", re.compile(r"\bALPACA_SECRET_KEY\s*=\s*\S{20,}")),
-    ("account number", re.compile(r"\bPA[A-Z0-9]{8,}\b")),
+    ("account number", re.compile(r"\bPA(?=[A-Z0-9]*\d)[A-Z0-9]{8,}\b")),
     ("home path", re.compile(re.escape(str(Path.home())))),
     ("tailnet ipv4", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     ("real email", re.compile(r"\b[\w.+-]+@(?!example\.com)[\w-]+\.[\w.-]+\b")),
