@@ -1,5 +1,5 @@
 name: risk-limits
-version: 1.0.0
-description: Pre-trade risk rules — caps on size, debit, defined-risk loss, symbol allowlist, and a hard stop on undefined-risk structures when live.
+version: 2.0.0
+description: Pre-trade risk rules with equity-scaled defaults — size, debit, defined risk, symbol lists, liquidity, minimum DTE, and a hard stop on undefined-risk structures when live. Every rule individually switchable.
 author: bundled
 enabled: true

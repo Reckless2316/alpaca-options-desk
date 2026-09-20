@@ -425,11 +425,14 @@ function assignStrike(k) {
 }
 
 // ----------------------------------------------------------- chain render --
+// Greek names spelled out: the symbols are only obvious if you already know
+// them, and this column header is often the first place someone meets them.
 const FIELD_SETS = {
-  quote:  [['bid', 'Bid', 2], ['ask', 'Ask', 2], ['mid', 'Mid', 2], ['last', 'Last', 2], ['iv', 'IV%', 1]],
-  greeks: [['delta', 'Δ', 3], ['gamma', 'Γ', 4], ['theta', 'Θ', 3], ['vega', 'V', 3], ['iv', 'IV%', 1]],
-  all:    [['bid', 'Bid', 2], ['ask', 'Ask', 2], ['mid', 'Mid', 2], ['spread_pct', 'Sp%', 0],
-           ['last', 'Last', 2], ['iv', 'IV%', 1], ['delta', 'Δ', 3], ['theta', 'Θ', 3]],
+  quote:  [['bid', 'Bid', 2], ['ask', 'Ask', 2], ['mid', 'Mid', 2], ['last', 'Last', 2], ['iv', 'IV %', 1]],
+  greeks: [['delta', 'Delta', 3], ['gamma', 'Gamma', 4], ['theta', 'Theta', 3],
+           ['vega', 'Vega', 3], ['iv', 'IV %', 1]],
+  all:    [['bid', 'Bid', 2], ['ask', 'Ask', 2], ['mid', 'Mid', 2], ['spread_pct', 'Spread %', 0],
+           ['last', 'Last', 2], ['iv', 'IV %', 1], ['delta', 'Delta', 3], ['theta', 'Theta', 3]],
 };
 
 function renderChain() {
@@ -590,7 +593,7 @@ function renderScorecard(m) {
     tiles.push(cell('ROC', pct(m.return_on_capital_pct), m.annualised_roc_pct != null
       ? `${pct(m.annualised_roc_pct, 0)} annualised` : (m.annualised_roc_note || ''), 'up'));
   if (m.theta_yield_pct_per_day != null)
-    tiles.push(cell('Θ yield', pct(m.theta_yield_pct_per_day, 3),
+    tiles.push(cell('Theta yield', pct(m.theta_yield_pct_per_day, 3),
       `${signed(m.dollar_greeks?.theta_per_day)}/day`, cls(m.theta_yield_pct_per_day)));
   if (m.risk_pct_of_equity != null)
     tiles.push(cell('Risk', pct(m.risk_pct_of_equity, 2), 'of account equity',
@@ -735,9 +738,14 @@ async function doSend() {
     : `<div class="kv"><span class="k">Max loss</span><span class="v down">${money(a.max_loss)}</span>
        <span class="k">Max profit</span><span class="v up">${a.profit_unbounded ? 'unlimited' : money(a.max_profit)}</span></div>`;
 
+  const marketClosed = S.gates && !(await api('/api/clock').catch(() => ({ is_open: true }))).is_open;
+  const queueNote = marketClosed
+    ? `<div class="warn-box">Market is closed — this will be sent as a <b>MARKET order</b>
+        (${$('#intentSel').value.toUpperCase()}) and will execute at the next open,
+        not at the limit shown above.</div>` : '';
   const ok = await confirmModal(
     `Send ${p.strategy.name}?`,
-    `${risk}<p><b>${qty}×</b> ${p.strategy.name} on ${p.underlying.symbol} —
+    `${queueNote}${risk}<p><b>${qty}×</b> ${p.strategy.name} on ${p.underlying.symbol} —
        ${otype} ${lim != null ? '@ net ' + fmt(lim) : ''} ${$('#tifSel').value.toUpperCase()}</p>
      ${legHtml}
      <p class="dim">Estimated cash: <b class="mono">${money(a.net_cash)}</b>
@@ -754,7 +762,23 @@ async function doSend() {
       qty, order_type: otype, limit_price: lim,
       tif: $('#tifSel').value, intent: $('#intentSel').value, confirm: true,
     }});
-    toast(`Order ${res.status} — ${res.id.slice(0, 8)}`, 'ok', 7000);
+    if (res.queued_for_next_open) {
+      const side = (res.intent || 'open').toUpperCase();
+      const when = res.next_open
+        ? new Date(res.next_open).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+        : 'the next session';
+      await authorize('Market order queued',
+        `<div class="ok-box"><b>MARKET ORDER PLACED — ${side}</b></div>
+         <p>The market is closed, so this was sent as a <b>market order</b> and
+            will execute at the next open (${when}).</p>
+         <div class="auth-row"><span class="s">${res.symbol || p.underlying.symbol}</span>
+           <span>${fmt(res.qty, 0)} × ${p.strategy.name}</span></div>
+         <p class="dim">Order ${res.id}<br>status ${res.status}</p>`,
+        'OK');
+      toast(`Market order queued for next open — ${side}`, 'ok', 9000);
+    } else {
+      toast(`Order ${res.status} — ${res.id.slice(0, 8)}`, 'ok', 7000);
+    }
     S.preview = null;
     $('#analysis').innerHTML = `<div class="ok-box">Submitted: <b>${res.id}</b><br>status ${res.status}</div>`;
     loadAccount(); loadOrders();
@@ -897,7 +921,20 @@ async function closeOne(symbol) {
   try {
     const r = await api(`/api/positions/${encodeURIComponent(symbol)}/close`,
                         { method: 'POST', body: { confirm: true } });
-    toast(`Closing ${symbol} — ${r.status}`, 'ok');
+    if (r.queued_for_next_open) {
+      const when = r.next_open
+        ? new Date(r.next_open).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+        : 'the next open';
+      await authorize('Market order queued',
+        `<div class="ok-box"><b>MARKET ORDER PLACED — CLOSE</b></div>
+         <p>The market is closed, so this close was sent as a <b>market order</b>
+            and will execute at the next open (${when}).</p>
+         <div class="auth-row"><span class="s">${symbol}</span><span>${r.status}</span></div>`,
+        'OK');
+      toast(`Close queued for next open — ${symbol}`, 'ok', 9000);
+    } else {
+      toast(`Closing ${symbol} — ${r.status}`, 'ok');
+    }
     S.picked.delete(symbol);
     loadPositions(); loadAccount();
   } catch (e) { toast(e.message, 'err', 9000); }
@@ -1069,16 +1106,16 @@ function renderPGreeks(g) {
   if (!g || g.error) { box.innerHTML = `<div class="err-box">${g?.error || 'unavailable'}</div>`; return; }
   const d = g.dollar_greeks, n = g.net_greeks;
   box.innerHTML = `<div class="sc-grid">
-      <div class="sc"><div class="k">Δ shares</div><div class="v ${cls(d.delta_shares)}">${fmt(d.delta_shares, 1)}</div>
+      <div class="sc"><div class="k">Delta (shares)</div><div class="v ${cls(d.delta_shares)}">${fmt(d.delta_shares, 1)}</div>
         <div class="s">directional exposure</div></div>
-      <div class="sc"><div class="k">Θ / day</div><div class="v ${cls(d.theta_per_day)}">${signed(d.theta_per_day)}</div>
+      <div class="sc"><div class="k">Theta / day</div><div class="v ${cls(d.theta_per_day)}">${signed(d.theta_per_day)}</div>
         <div class="s">time decay $/day</div></div>
-      <div class="sc"><div class="k">Vega / 1 vol</div><div class="v">${signed(d.vega_per_1vol)}</div>
+      <div class="sc"><div class="k">Vega / 1 vol pt</div><div class="v">${signed(d.vega_per_1vol)}</div>
         <div class="s">per 1 IV point</div></div>
-      <div class="sc"><div class="k">Γ / 1 pt</div><div class="v">${fmt(d.gamma_per_1pt, 3)}</div>
+      <div class="sc"><div class="k">Gamma / 1 pt</div><div class="v">${fmt(d.gamma_per_1pt, 3)}</div>
         <div class="s">Δ change per $1</div></div>
-      <div class="sc"><div class="k">Net Δ</div><div class="v">${fmt(n.delta, 3)}</div><div class="s">contracts</div></div>
-      <div class="sc"><div class="k">Equity Δ</div><div class="v">${fmt(g.equity_delta_shares, 0)}</div>
+      <div class="sc"><div class="k">Net delta</div><div class="v">${fmt(n.delta, 3)}</div><div class="s">contracts</div></div>
+      <div class="sc"><div class="k">Equity delta</div><div class="v">${fmt(g.equity_delta_shares, 0)}</div>
         <div class="s">shares held</div></div>
     </div>` +
     (g.no_quote?.length ? `<div class="warn-box" style="margin-top:10px">No live quote for

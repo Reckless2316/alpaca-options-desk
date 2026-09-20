@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only self test. Places no orders.
+"""Self test. Read-only, with one exception noted below.
 
-Gate checks run against an isolated temporary state dir, so your real
-arming state is never touched.
+Gate checks run against an isolated temporary state dir, so your real arming
+state is never touched.
+
+With --api and the market closed, ONE order is placed and cancelled within the
+same check, to prove that a closed market queues rather than errors. That path
+cannot be verified any other way, and it is cancelled in a finally block.
 
 Exercises credentials, live market data, every strategy in the catalog, the
 payoff math (against known closed-form answers), and the safety guards.
@@ -11,6 +15,14 @@ payoff math (against known closed-form answers), and the safety guards.
     python selftest.py --api      # also hit a running server on :8787
 """
 from __future__ import annotations
+
+# Hand over to .venv's interpreter before importing anything third-party,
+# so `python3 selftest.py` works from a shell that never activated the venv.
+import pathlib as _pl
+import sys as _sys
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent))
+from atrade_bootstrap import ensure_venv as _ensure_venv
+_ensure_venv(__file__, needs="alpaca")
 
 import json
 import math
@@ -624,6 +636,38 @@ def main(use_api: bool) -> int:
             assert not d["live"], "live must NOT default open"
             return "paper open, live shut"
 
+        @check("closed market queues instead of erroring")
+        def _():
+            with urllib.request.urlopen(B + "/api/clock", timeout=15) as f:
+                if json.load(f)["is_open"]:
+                    return "skipped — market is open"
+            code, d = post("/api/order", {
+                "strategy": "long_call", "symbol": SYM, "strikes": [ks[atm_i]],
+                "expirations": [exp], "qty": 1, "order_type": "limit",
+                "limit_price": 0.05, "confirm": True, "source": "selftest"})
+            if code != 200:
+                raise AssertionError(f"order refused while closed: {d}")
+            oid = d.get("id")
+            try:
+                assert d.get("queued_for_next_open") is True, "not flagged as queued"
+                assert d.get("intent") == "open", d.get("intent")
+                # Alpaca rejects options MARKET orders outside RTH, so the queued
+                # order must be a marketable LIMIT, never a market order.
+                assert d.get("limit_price"), "queued order has no limit price"
+            finally:
+                if oid:
+                    urllib.request.urlopen(urllib.request.Request(
+                        B + "/api/order/" + oid, method="DELETE"), timeout=20).read()
+            return f"queued @ {d['limit_price']}, then cancelled"
+
+        @check("order audit records attribution")
+        def _():
+            with urllib.request.urlopen(B + "/api/orders/audit?limit=20", timeout=15) as f:
+                rows = json.load(f)
+            assert rows, "audit log is empty"
+            assert any(r.get("source") for r in rows), "no source recorded"
+            return f"{len(rows)} entries"
+
         @check("POST /api/flatten without confirm is a dry run")
         def _():
             code, d = post("/api/flatten", {"confirm": False})
@@ -635,7 +679,11 @@ def main(use_api: bool) -> int:
         print("\nFailures:")
         for n, e in FAIL:
             print(f"  - {n}: {e}")
-    print("No orders were placed.\n")
+    if use_api:
+        print("Read-only, except one $0-risk order placed and immediately "
+              "cancelled to prove closed-market queueing works.\n")
+    else:
+        print("No orders were placed.\n")
     return 1 if FAIL else 0
 
 

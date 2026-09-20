@@ -406,7 +406,35 @@ TOOLS = [
 ]
 
 
+def _adapt(fn):
+    """Bridge the registry's calling convention to our handlers.
+
+    ``ToolRegistry.dispatch`` calls ``handler(args, **kwargs)`` -- the tool
+    arguments arrive as ONE positional dict, not as keywords. Our handlers are
+    written with named parameters because that keeps them readable and
+    directly testable, so the unpacking happens here instead of in fifteen
+    function signatures.
+
+    Anything unexpected (None, a non-dict, extra host kwargs) is tolerated:
+    a dispatcher-shape surprise should surface as a tool message, never as a
+    TypeError that looks like the desk is broken.
+    """
+    import functools
+
+    @functools.wraps(fn)
+    def handler(args=None, **kwargs):
+        params = dict(args) if isinstance(args, dict) else {}
+        for k, v in kwargs.items():
+            params.setdefault(k, v)
+        try:
+            return fn(**params)
+        except TypeError as e:
+            return f"error: bad arguments for {fn.__name__}: {e}"
+
+    return handler
+
+
 def register_tools(ctx) -> None:
     for name, schema, handler, emoji in TOOLS:
         ctx.register_tool(name=name, toolset="trade_ai", schema=schema,
-                          handler=handler, emoji=emoji)
+                          handler=_adapt(handler), emoji=emoji)

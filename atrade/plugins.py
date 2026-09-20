@@ -13,6 +13,7 @@ Extension points, in rough order of usefulness:
     ctx.register_scanner(name, fn)      a chain screen the UI/agent can run
     ctx.register_hook(event, fn)        observe previews, orders, fills
     ctx.register_panel(spec)            declare a UI panel
+    ctx.register_config(schema)         declare editable settings
 
 Risk rules are the point of the whole system: a rule is a plain function that
 receives the built order and returns a veto string, and a veto is enforced at
@@ -22,6 +23,7 @@ as an error to swallow -- a broken risk rule must not open the door.
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import sys
 import traceback
@@ -38,6 +40,62 @@ HOOKS = ("on_preview", "on_order_built", "on_order_submitted", "on_order_rejecte
          "on_gate_change", "on_startup")
 
 
+def _state_path() -> Path:
+    from .gates import STATE_DIR
+    return STATE_DIR / "plugins.json"
+
+
+def load_state() -> dict:
+    """Per-machine plugin state: which are off, and any config overrides.
+
+    Kept outside the repo because it is a local preference, not source. A
+    missing or corrupt file means "everything default and enabled" -- unlike
+    the trading gates, a plugin toggle has no fail-closed direction worth
+    honouring, and refusing to load plugins because a preferences file is
+    malformed would be worse than ignoring it.
+    """
+    try:
+        p = _state_path()
+        if p.exists():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                d.setdefault("disabled", [])
+                d.setdefault("config", {})
+                return d
+    except Exception as e:
+        log.warning("plugin state unreadable (%s); using defaults", e)
+    return {"disabled": [], "config": {}}
+
+
+def save_state(state: dict) -> None:
+    p = _state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def set_enabled(name: str, enabled: bool) -> dict:
+    st = load_state()
+    off = set(st.get("disabled", []))
+    off.discard(name) if enabled else off.add(name)
+    st["disabled"] = sorted(off)
+    save_state(st)
+    return st
+
+
+def set_config(name: str, values: dict) -> dict:
+    st = load_state()
+    st.setdefault("config", {}).setdefault(name, {}).update(values or {})
+    save_state(st)
+    return st
+
+
+def reset_config(name: str) -> dict:
+    st = load_state()
+    st.get("config", {}).pop(name, None)
+    save_state(st)
+    return st
+
+
 @dataclass
 class PluginInfo:
     name: str
@@ -48,6 +106,8 @@ class PluginInfo:
     enabled: bool = True
     error: str | None = None
     provides: dict = field(default_factory=dict)
+    config_schema: dict = field(default_factory=dict)
+    config: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -100,6 +160,25 @@ class PluginContext:
         self._r.panels.append(spec)
         self._r.provided(self._name, "panels", spec.get("id", "panel"))
 
+    def register_config(self, schema: dict) -> None:
+        """Declare editable settings.
+
+        Each entry: {"type", "default", "label", "help", optional "min"/"max"
+        /"choices"/"unit"}. The desk resolves saved overrides over the
+        defaults and hands the plugin a plain dict via ``ctx.config()``.
+        """
+        info = self._r.plugins.get(self._name)
+        if info is not None:
+            info.config_schema = schema
+            info.config = self._r.resolved_config(self._name, schema)
+        self._r.provided(self._name, "config", f"{len(schema)} setting(s)")
+
+    def config(self) -> dict:
+        """Current settings, re-read each call so edits apply without a reload."""
+        info = self._r.plugins.get(self._name)
+        schema = info.config_schema if info else {}
+        return self._r.resolved_config(self._name, schema)
+
     def log(self, msg: str) -> None:
         log.info("[%s] %s", self._name, msg)
 
@@ -112,6 +191,32 @@ class Registry:
         self.hooks: dict[str, list[tuple[str, Callable]]] = {}
         self.panels: list[dict] = []
         self.loaded = False
+
+    def resolved_config(self, name: str, schema: dict) -> dict:
+        """Saved overrides layered over the schema defaults, type-coerced.
+
+        A bad saved value falls back to the default rather than raising: a
+        typo in a preferences file must not take the risk rules offline.
+        """
+        saved = load_state().get("config", {}).get(name, {})
+        out = {}
+        for key, spec in (schema or {}).items():
+            val = saved.get(key, spec.get("default"))
+            want = spec.get("type")
+            try:
+                if want == "int" and val is not None:
+                    val = int(val)
+                elif want == "float" and val is not None:
+                    val = float(val)
+                elif want == "bool":
+                    val = bool(val) if not isinstance(val, str) \
+                        else val.strip().lower() in ("1", "true", "yes", "on")
+                elif want == "list" and isinstance(val, str):
+                    val = [x.strip().upper() for x in val.replace(",", " ").split() if x.strip()]
+            except (TypeError, ValueError):
+                val = spec.get("default")
+            out[key] = val
+        return out
 
     def provided(self, plugin: str, kind: str, item: str) -> None:
         info = self.plugins.get(plugin)
@@ -151,6 +256,10 @@ class Registry:
                 info.enabled = enabled
             except Exception as e:
                 info.error = f"bad plugin.yaml: {e}"
+        # A manifest can ship disabled; the user's own toggle wins over it.
+        state = load_state()
+        if name in state.get("disabled", []):
+            info.enabled = False
         self.plugins[name] = info
         if not info.enabled:
             return
@@ -201,7 +310,9 @@ class Registry:
         return [
             {"name": p.name, "version": p.version, "description": p.description,
              "author": p.author, "enabled": p.enabled, "error": p.error,
-             "path": p.path, "provides": p.provides}
+             "path": p.path, "provides": p.provides,
+             "config_schema": p.config_schema,
+             "config": self.resolved_config(p.name, p.config_schema)}
             for p in sorted(self.plugins.values(), key=lambda x: x.name)
         ]
 

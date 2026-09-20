@@ -6,6 +6,7 @@ trading endpoint.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime
 from math import gcd
@@ -24,6 +25,47 @@ from . import client, gates, plugins, strategies
 
 NY = ZoneInfo("America/New_York")
 MULTIPLIER = 100
+MAX_AUDIT = 1000
+
+
+def _audit_path():
+    from .gates import STATE_DIR
+    return STATE_DIR / "orders.jsonl"
+
+
+def audit_order(event: str, **fields) -> None:
+    """Append-only record of everything that reaches the broker.
+
+    Uvicorn runs quiet, so without this there is no way to attribute an order
+    after the fact -- which is exactly the question you ask when one appears
+    that you did not expect. Written before the call returns, so a submission
+    that errors halfway is still recorded.
+    """
+    try:
+        path = _audit_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"at": datetime.now(tz=NY).isoformat(), "event": event, **fields}
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass                    # auditing must never break the trading path
+
+
+def order_audit(limit: int = 100) -> list[dict]:
+    try:
+        path = _audit_path()
+        if not path.exists():
+            return []
+        lines = path.read_text(encoding="utf-8").splitlines()[-limit:]
+        out = []
+        for ln in reversed(lines):
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                continue
+        return out
+    except Exception:
+        return []
 
 
 class OrderError(RuntimeError):
@@ -352,7 +394,8 @@ def preview(strategy_id: str, root: str, strikes: list[float],
         elif l.mid and (l.ask - l.bid) / l.mid > 0.25:
             warnings.append(f"{l.symbol} spread is {(l.ask - l.bid) / l.mid * 100:.0f}% of mid — illiquid.")
     if not clock()["is_open"]:
-        warnings.append("Market is closed. Orders will queue until the next session.")
+        warnings.append("Market is closed — an order sent now becomes a MARKET "
+                        "order queued for the next open, not this limit price.")
 
     return {
         "strategy": strat.to_dict(),
@@ -433,6 +476,9 @@ def submit(request, *, confirm: bool = False, intent: str = "open",
     mode = current_mode()
     decision = gates.check(mode, intent=intent)
     if not decision.allowed:
+        audit_order("blocked_by_gate", source=source, mode=mode, intent=intent,
+                    reason=decision.reason,
+                    symbol=getattr(request, "symbol", None))
         raise gates.GateError(f"[{mode.upper()}] {decision.reason}")
 
     # Plugin risk rules run only on opening trades: a rule must never be able to
@@ -441,12 +487,24 @@ def submit(request, *, confirm: bool = False, intent: str = "open",
     if intent == "open" and risk_context:
         vetoes = reg.check_risk(mode=mode, source=source, **risk_context)
         if vetoes:
+            audit_order("blocked_by_risk", source=source, mode=mode,
+                        symbol=risk_context.get("symbol"),
+                        qty=risk_context.get("qty"),
+                        vetoes=[f"{v.rule}: {v.message}" for v in vetoes])
             reg.fire("on_order_rejected", mode=mode, source=source,
                      vetoes=[v.__dict__ for v in vetoes], **risk_context)
             raise RiskVeto("Blocked by risk rules: " +
                            " | ".join(f"{v.rule}: {v.message}" for v in vetoes))
 
+    audit_order("submit", source=source, mode=mode, intent=intent,
+                symbol=getattr(request, "symbol", None),
+                qty=float(getattr(request, "qty", 0) or 0),
+                order_class=str(getattr(request, "order_class", "simple")),
+                limit_price=_f(getattr(request, "limit_price", None)),
+                legs=[getattr(l, "symbol", None) for l in (getattr(request, "legs", None) or [])])
     o = client.trading().submit_order(request)
+    audit_order("submitted", source=source, order_id=str(o.id),
+                status=str(o.status).split(".")[-1])
     reg.fire("on_order_submitted", mode=mode, source=source, order_id=str(o.id))
     return {
         "id": str(o.id),
@@ -462,6 +520,7 @@ def submit(request, *, confirm: bool = False, intent: str = "open",
 
 
 def cancel(order_id: str) -> dict:
+    audit_order("cancel", order_id=order_id)
     client.trading().cancel_order_by_id(order_id)
     return {"cancelled": order_id}
 
@@ -472,9 +531,44 @@ def cancel_all() -> dict:
 
 
 def close_position(symbol: str, *, confirm: bool = False, source: str = "gui") -> dict:
+    """Close one position.
+
+    Alpaca's close_position sends a MARKET order, which it then refuses for
+    options outside RTH. So when the market is shut and the position is an
+    option, we place a marketable limit to exit instead -- otherwise "close
+    this" simply fails every evening and all weekend.
+    """
     if not confirm:
         raise OrderError("Refusing to close: confirm flag was not set.")
     gates.check(current_mode(), intent="close").raise_if_blocked()
+    audit_order("close_position", source=source, symbol=symbol, mode=current_mode())
+
+    occ = chain_mod.parse_occ(symbol)
+    if occ is not None and not clock()["is_open"]:
+        pos = next((p for p in positions() if p["symbol"] == symbol), None)
+        if pos is None:
+            raise OrderError(f"No open position in {symbol}.")
+        qty = abs(pos["qty"])
+        closing_side = "sell" if pos["qty"] > 0 else "buy"
+        q = chain_mod.quotes_for([symbol]).get(symbol) or {}
+        px = q.get("bid") if closing_side == "sell" else q.get("ask")
+        px = px or q.get("mid")
+        if not px:
+            raise OrderError(
+                f"{symbol} has no quote right now, so it cannot be priced for a "
+                f"queued exit. Close it once the market opens.")
+        # shade toward the book so it fills into the open
+        px = round(px * (0.95 if closing_side == "sell" else 1.05), 2) or 0.01
+        leg = BuiltLeg(symbol=symbol, type=occ.type, side=closing_side, ratio=1,
+                       strike=occ.strike, expiration=occ.expiration.isoformat(),
+                       price=px)
+        req = build_order([leg], int(qty), order_type="limit",
+                          limit_price=px, tif="day", intent="close")
+        res = submit(req, confirm=True, intent="close", source=source)
+        res["queued_for_next_open"] = True
+        res["intent"] = "close"
+        return res
+
     o = client.trading().close_position(symbol)
     return {"id": str(o.id), "symbol": o.symbol, "status": str(o.status).split(".")[-1]}
 
@@ -486,6 +580,8 @@ def flatten(*, confirm: bool = False, cancel_orders: bool = True) -> dict:
         return {"dry_run": True, "would_close": positions(),
                 "note": "Pass confirm=true to actually submit closing orders."}
     gates.check(current_mode(), intent="close").raise_if_blocked()
+    audit_order("flatten", source="api", mode=current_mode(),
+                positions=[p["symbol"] for p in positions()])
     res = client.trading().close_all_positions(cancel_orders=cancel_orders)
     return {"dry_run": False, "closed": [
         {"symbol": getattr(r, "symbol", None), "status": getattr(r, "status", None)} for r in (res or [])

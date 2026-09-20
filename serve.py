@@ -2,6 +2,14 @@
 """Launch the Alpaca Options Desk web GUI."""
 from __future__ import annotations
 
+# Hand over to .venv's interpreter before importing anything third-party,
+# so `python3 serve.py` works from a shell that never activated the venv.
+import pathlib as _pl
+import sys as _sys
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent))
+from atrade_bootstrap import ensure_venv as _ensure_venv
+_ensure_venv(__file__, needs="uvicorn")
+
 import argparse
 import json
 import os

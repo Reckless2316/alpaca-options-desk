@@ -111,6 +111,8 @@ class OrderBody(PreviewBody):
     intent: str = "open"
     confirm: bool = False
     source: str = "gui"
+    queue_when_closed: bool = True
+    queue_buffer_pct: float = 5.0
 
 
 @app.post("/api/preview")
@@ -123,14 +125,44 @@ def post_preview(body: PreviewBody):
 def post_order(body: OrderBody):
     if not body.confirm:
         raise HTTPException(400, "Order not confirmed. The UI must send confirm=true.")
+
+    # Queue instead of erroring when the market is shut.
+    #
+    # Alpaca REFUSES options market orders outside RTH ("options market orders
+    # are only allowed during market hours", code 42210000) but accepts limit
+    # orders and holds them for the open. So the way to queue an option is a
+    # MARKETABLE limit -- buy at the ask, sell at the bid -- which behaves like
+    # a market order when the bell rings while staying an order Alpaca will
+    # take now. Sending a literal market order here would be rejected.
+    queued = False
+    try:
+        market_open = orders.clock()["is_open"]
+    except Exception:
+        market_open = True          # can't tell -> do not silently change the order
+    if not market_open and body.queue_when_closed:
+        body.order_type = "limit"
+        body.tif = "day"
+        queued = True
     legs = _guard(orders.build_legs, body.strategy, body.symbol.upper(),
                   body.strikes, body.expirations)
     _guard(orders.price_legs, legs)
+
+    if queued:
+        # price_legs already costed buys at the ask and sells at the bid, so the
+        # net is marketable by construction; the buffer only improves the odds
+        # of filling into the opening print.
+        net = sum((1 if l.side == "buy" else -1) * l.ratio * (l.price or 0) for l in legs)
+        buf = 1.0 + max(0.0, min(body.queue_buffer_pct, 25.0)) / 100.0
+        body.limit_price = round(abs(net) * (buf if net > 0 else 1 / buf), 2) or 0.01
     req = _guard(orders.build_order, legs, body.qty, order_type=body.order_type,
                  limit_price=body.limit_price, tif=body.tif, intent=body.intent)
     strat = strategies.get(body.strategy)
+    try:
+        equity = orders.account().get("equity")
+    except Exception:
+        equity = None          # rules fall back to their absolute ceilings
     risk_ctx = {
-        "symbol": body.symbol.upper(), "qty": body.qty,
+        "symbol": body.symbol.upper(), "qty": body.qty, "equity": equity,
         "legs": [l.to_dict() for l in legs],
         "analytics": orders.analyze(legs, body.qty,
                                     chain_mod.spot(body.symbol.upper())["price"]),
@@ -138,6 +170,13 @@ def post_order(body: OrderBody):
     }
     result = _guard(orders.submit, req, confirm=True, intent=body.intent,
                     source=body.source, risk_context=risk_ctx)
+    result["queued_for_next_open"] = queued
+    result["intent"] = body.intent
+    if queued:
+        try:
+            result["next_open"] = orders.clock()["next_open"]
+        except Exception:
+            pass
     chain_mod.clear_cache()
     return result
 
@@ -154,13 +193,21 @@ def post_cancel_all():
 
 class CloseBody(BaseModel):
     confirm: bool = False
+    source: str = "gui"
 
 
 @app.post("/api/positions/{symbol}/close")
 def post_close(symbol: str, body: CloseBody):
     if not body.confirm:
         raise HTTPException(400, "Close not confirmed.")
-    res = _guard(orders.close_position, symbol, confirm=True)
+    res = _guard(orders.close_position, symbol, confirm=True, source=body.source)
+    try:
+        c = orders.clock()
+        res["queued_for_next_open"] = not c["is_open"]
+        res["next_open"] = c["next_open"]
+    except Exception:
+        pass
+    res["intent"] = "close"
     chain_mod.clear_cache()
     return res
 
@@ -215,6 +262,12 @@ def post_gate_close(body: GateBody):
 @app.post("/api/gates/renew")
 def post_gate_renew(body: GateBody):
     return _guard(gates.renew, body.gate, source="gui", ttl=body.ttl)
+
+
+@app.get("/api/orders/audit")
+def get_order_audit(limit: int = 100):
+    """Append-only local record of every order this desk sent, and who asked."""
+    return orders.order_audit(limit)
 
 
 @app.get("/api/gates/audit")
@@ -308,6 +361,59 @@ def get_plugins():
 def post_plugins_reload():
     r = plugins.REGISTRY.load(reload=True)
     return {"reloaded": True, "plugins": r.info()}
+
+
+class PluginToggle(BaseModel):
+    enabled: bool
+
+
+class PluginConfig(BaseModel):
+    values: dict
+
+
+@app.post("/api/plugins/{name}/enabled")
+def post_plugin_enabled(name: str, body: PluginToggle):
+    if name not in plugins.registry().plugins:
+        raise HTTPException(404, f"no plugin named '{name}'")
+    plugins.set_enabled(name, body.enabled)
+    r = plugins.REGISTRY.load(reload=True)
+    return {"name": name, "enabled": body.enabled,
+            "risk_rules_active": len(r.risk_rules), "plugins": r.info()}
+
+
+@app.get("/api/plugins/{name}/config")
+def get_plugin_config(name: str):
+    reg = plugins.registry()
+    info = reg.plugins.get(name)
+    if info is None:
+        raise HTTPException(404, f"no plugin named '{name}'")
+    return {"name": name, "schema": info.config_schema,
+            "values": reg.resolved_config(name, info.config_schema)}
+
+
+@app.post("/api/plugins/{name}/config")
+def post_plugin_config(name: str, body: PluginConfig):
+    reg = plugins.registry()
+    info = reg.plugins.get(name)
+    if info is None:
+        raise HTTPException(404, f"no plugin named '{name}'")
+    unknown = set(body.values) - set(info.config_schema)
+    if unknown:
+        raise HTTPException(400, f"unknown setting(s): {', '.join(sorted(unknown))}")
+    plugins.set_config(name, body.values)
+    return {"name": name,
+            "values": reg.resolved_config(name, info.config_schema)}
+
+
+@app.delete("/api/plugins/{name}/config")
+def delete_plugin_config(name: str):
+    reg = plugins.registry()
+    info = reg.plugins.get(name)
+    if info is None:
+        raise HTTPException(404, f"no plugin named '{name}'")
+    plugins.reset_config(name)
+    return {"name": name, "values": reg.resolved_config(name, info.config_schema),
+            "reset": True}
 
 
 # ----------------------------------------------------------------- static --
