@@ -167,6 +167,13 @@ class ScannerTest(unittest.TestCase):
                 with self.assertRaisesRegex(self.plugin.ScanError, words):
                     self.scan(api, ["AAPL"])
 
+    def test_days_can_be_raised_and_a_refusal_says_so(self):
+        api = FakeApi({("AAPL", "mentions"): http_error(403)})
+        with mock.patch.dict(os.environ, {"ASSETFEED_DAYS": "30"}):
+            with self.assertRaisesRegex(self.plugin.ScanError, "30 days.*ASSETFEED_DAYS"):
+                self.scan(api, ["AAPL"])
+        self.assertEqual(api.calls[0][1]["days"], "30")
+
     def test_missing_key_is_explained_before_any_request(self):
         api = FakeApi({})
         with mock.patch.dict(os.environ, {"ASSETFEED_API_KEY": ""}):

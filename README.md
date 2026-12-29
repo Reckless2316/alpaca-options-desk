@@ -147,7 +147,8 @@ width, and hard-blocks undefined-risk structures on live.
 The bundled `crowd-attention` plugin shows which tickers are being mentioned far
 more than on earlier weekdays, with a sentiment reading for the flagged ones. It
 is read-only. The data is daily and can be a day or two behind, so each line
-carries its date. The desk does not run scanners from the GUI yet, so run it from a
+carries its date. It asks for 7 days; set `ASSETFEED_DAYS` for a longer window
+if your key allows it. The desk does not run scanners from the GUI yet, so run it from a
 terminal:
 
 ```bash

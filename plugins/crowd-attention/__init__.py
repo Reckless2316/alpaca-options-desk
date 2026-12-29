@@ -54,6 +54,14 @@ SCHEMA = {
 _ctx = None
 
 
+def _days() -> int:
+    """DAYS unless ASSETFEED_DAYS asks for a longer window."""
+    try:
+        return max(DAYS, int(os.getenv("ASSETFEED_DAYS") or DAYS))
+    except ValueError:
+        return DAYS
+
+
 class ScanError(RuntimeError):
     """The screen cannot run at all: no key, or the API refused it."""
 
@@ -67,7 +75,7 @@ def _cfg() -> dict:
 def _weekday_series(kind: str, asset_class: str, symbol: str, key: str, opener) -> dict:
     """{date: value} for the weekdays in the reply that have a value."""
     query = urlencode({"class": asset_class, "identifier": symbol,
-                       "kind": kind, "days": DAYS})
+                       "kind": kind, "days": _days()})
     request = urllib.request.Request(f"{API}?{query}",
                                      headers={"Authorization": f"Bearer {key}"})
     with opener(request, timeout=20) as response:
@@ -111,6 +119,10 @@ def scan(symbols=None, *, opener=urllib.request.urlopen) -> list[dict]:
             rows.append(_row(symbol, "etf" if symbol in etfs else "stock",
                              cfg, key, opener))
         except urllib.error.HTTPError as e:
+            if e.code == 403 and _days() > DAYS:
+                raise ScanError(f"AssetFeed did not allow {_days()} days with this key "
+                                "(HTTP 403). Lower ASSETFEED_DAYS or check "
+                                "ASSETFEED_API_KEY.") from e
             if e.code in (401, 403):
                 raise ScanError(f"AssetFeed refused the API key (HTTP {e.code}). "
                                 "Check ASSETFEED_API_KEY.") from e
