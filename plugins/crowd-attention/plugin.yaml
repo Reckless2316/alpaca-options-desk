@@ -1,0 +1,5 @@
+name: crowd-attention
+version: 1.0.0
+description: Scanner for tickers mentioned far more than on earlier weekdays, with mood. Read-only. Needs ASSETFEED_API_KEY.
+author: AssetFeed
+enabled: true

@@ -142,6 +142,22 @@ A rule that *raises* counts as a veto — a broken rule must not open the door.
 The bundled `risk-limits` plugin caps size, debit, defined risk and spread
 width, and hard-blocks undefined-risk structures on live.
 
+### Crowd attention scanner
+
+The bundled `crowd-attention` plugin shows which tickers are being mentioned far
+more than on earlier weekdays, with a sentiment reading for the flagged ones. It
+is read-only. The data is daily and can be a day or two behind, so each line
+carries its date. It asks for 7 days; set `ASSETFEED_DAYS` for a longer window
+if your key allows it. The desk does not run scanners from the GUI yet, so run it from a
+terminal:
+
+```bash
+export ASSETFEED_API_KEY=your-key
+python plugins/crowd-attention/__init__.py AAPL NVDA SPY
+```
+
+Data comes from the [AssetFeed API](https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=alpaca-options-desk).
+
 ## Hermes integration
 
 Installed at `~/.hermes/plugins/trade-ai/`; `hermes plugins validate` passes all
