@@ -1,0 +1,5 @@
+name: crowd-attention
+version: 1.0.0
+description: Local attention and sentiment for the selected ticker
+author: Options Desk
+enabled: false

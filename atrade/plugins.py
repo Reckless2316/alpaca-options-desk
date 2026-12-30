@@ -10,7 +10,7 @@ Extension points, in rough order of usefulness:
 
     ctx.register_strategy(Strategy)     add to the multi-leg catalog
     ctx.register_risk_rule(fn)          veto an order before it is sent
-    ctx.register_scanner(name, fn)      a chain screen the UI/agent can run
+    ctx.register_scanner(name, fn)      register scanner metadata (trusted Python)
     ctx.register_hook(event, fn)        observe previews, orders, fills
     ctx.register_panel(spec)            declare a UI panel
     ctx.register_config(schema)         declare editable settings
@@ -26,13 +26,17 @@ import importlib.util
 import json
 import logging
 import sys
+import tempfile
+import threading
 import traceback
+from functools import wraps
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 log = logging.getLogger("atrade.plugins")
 
+_lock = threading.RLock()
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SEARCH_PATHS = [PROJECT_ROOT / "plugins"]
 
@@ -46,21 +50,20 @@ def _state_path() -> Path:
 
 
 def load_state() -> dict:
-    """Per-machine plugin state: which are off, and any config overrides.
-
-    Kept outside the repo because it is a local preference, not source. A
-    missing or corrupt file means "everything default and enabled" -- unlike
-    the trading gates, a plugin toggle has no fail-closed direction worth
-    honouring, and refusing to load plugins because a preferences file is
-    malformed would be worse than ignoring it.
-    """
+    """Bad preferences restore manifest defaults. Data-only screens default off."""
     try:
         p = _state_path()
         if p.exists():
             d = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(d, dict):
-                d.setdefault("disabled", [])
                 d.setdefault("config", {})
+                for key in ("enabled", "disabled"):
+                    names = d.setdefault(key, [])
+                    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                        raise ValueError("invalid plugin overrides")
+                if not isinstance(d["config"], dict) or not all(
+                        isinstance(v, dict) for v in d["config"].values()):
+                    raise ValueError("invalid plugin config")
                 return d
     except Exception as e:
         log.warning("plugin state unreadable (%s); using defaults", e)
@@ -70,18 +73,42 @@ def load_state() -> dict:
 def save_state(state: dict) -> None:
     p = _state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    f = tempfile.NamedTemporaryFile("w", dir=p.parent, delete=False, encoding="utf-8")
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(state, f, indent=2)
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
+def _serialized(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+    return call
+
+
+@_serialized
 def set_enabled(name: str, enabled: bool) -> dict:
     st = load_state()
     off = set(st.get("disabled", []))
-    off.discard(name) if enabled else off.add(name)
+    on = set(st.get("enabled", []))
+    if enabled:
+        off.discard(name)
+        on.add(name)
+    else:
+        on.discard(name)
+        off.add(name)
+    st["enabled"] = sorted(on)
     st["disabled"] = sorted(off)
     save_state(st)
     return st
 
 
+@_serialized
 def set_config(name: str, values: dict) -> dict:
     st = load_state()
     st.setdefault("config", {}).setdefault(name, {}).update(values or {})
@@ -89,6 +116,7 @@ def set_config(name: str, values: dict) -> dict:
     return st
 
 
+@_serialized
 def reset_config(name: str) -> dict:
     st = load_state()
     st.get("config", {}).pop(name, None)
@@ -104,6 +132,7 @@ class PluginInfo:
     author: str = ""
     path: str = ""
     enabled: bool = True
+    data_only: bool = False
     error: str | None = None
     provides: dict = field(default_factory=dict)
     config_schema: dict = field(default_factory=dict)
@@ -146,6 +175,8 @@ class PluginContext:
         self._r.provided(self._name, "risk_rules", rule)
 
     def register_scanner(self, name: str, fn: Callable, *, description: str = "") -> None:
+        if name in self._r.scanners:
+            raise ValueError("Duplicate scanner name")
         self._r.scanners[name] = {"fn": fn, "plugin": self._name, "description": description}
         self._r.provided(self._name, "scanners", name)
 
@@ -167,6 +198,13 @@ class PluginContext:
         /"choices"/"unit"}. The desk resolves saved overrides over the
         defaults and hands the plugin a plain dict via ``ctx.config()``.
         """
+        # The entire schema (including defaults) and overrides are public to the UI.
+        for key, field_spec in schema.items():
+            flat = key.lower().replace("_", "").replace("-", "")
+            if (field_spec.get("secret") or field_spec.get("type") in ("password", "secret")
+                    or flat in ("key", "auth") or any(word in flat for word in
+                    ("apikey", "token", "secret", "password", "credential", "privatekey"))):
+                raise ValueError("Keep credentials outside plugin settings")
         info = self._r.plugins.get(self._name)
         if info is not None:
             info.config_schema = schema
@@ -236,15 +274,75 @@ class Registry:
         return list(found.values())
 
     def load(self, *, reload: bool = False) -> "Registry":
-        if self.loaded and not reload:
+        with _lock:
+            if self.loaded and not reload:
+                return self
+            # Build separately. A reload must never expose an empty risk registry.
+            fresh = Registry()
+            for path in fresh.discover():
+                fresh._load_one(path)
+            fresh._load_screens()
+            fresh.loaded = True
+            self.__dict__ = fresh.__dict__
+            self.fire("on_startup")
             return self
-        if reload:
-            self.__init__()
-        for path in self.discover():
-            self._load_one(path)
-        self.loaded = True
-        self.fire("on_startup")
+
+    def _load_screens(self):
+        """Only known manifest paths and built-in readers. Never import user code here."""
+        from .attention import SCREENS
+        from .gates import STATE_DIR
+
+        state = load_state()
+        for name, fn in SCREENS.items():
+            path = STATE_DIR / "scanners" / name
+            meta = path / "plugin.yaml"
+            if not meta.is_file() or name in self.plugins or name in self.scanners:
+                continue
+            info = PluginInfo(name=name, path=str(path), enabled=False, data_only=True)
+            self.plugins[name] = info
+            try:
+                if meta.is_symlink() or meta.stat().st_size > 4096:
+                    raise ValueError
+                info.version, info.description, info.author, _ = _tiny_yaml(meta)
+                key = "screen:" + name
+                info.enabled = key in state.get("enabled", []) and key not in state["disabled"]
+                if info.enabled:
+                    ctx = PluginContext(self, name)
+                    ctx.register_scanner(name, fn, description=info.description)
+                    ctx.register_panel({"id": name, "scanner": name, "type": "attention-v1"})
+            except (ValueError, OSError):
+                info.enabled = False
+                info.error = "Invalid scanner manifest or preferences"
+
+    @_serialized
+    def toggle(self, name, enabled):
+        info = self.plugins.get(name)
+        if info is None:
+            raise KeyError(name)
+        if not info.data_only:
+            set_enabled(name, enabled)
+            return self.load(reload=True)
+        # Scanner toggles never re-import Python plugins or rerun startup hooks.
+        set_enabled("screen:" + name, enabled)
+        fresh = Registry()
+        fresh.plugins = {k: v for k, v in self.plugins.items() if not v.data_only}
+        fresh.scanners = {k: v for k, v in self.scanners.items() if v["plugin"] in fresh.plugins}
+        fresh.panels = [p for p in self.panels if p["plugin"] in fresh.plugins]
+        fresh._load_screens()
+        self.__dict__ = dict(vars(self), plugins=fresh.plugins, scanners=fresh.scanners,
+                             panels=fresh.panels)
         return self
+
+    @_serialized
+    def web_scanner(self, name):
+        from .attention import SCREENS
+
+        entry = self.scanners.get(name)
+        info = self.plugins.get(name)
+        if (entry and info and info.data_only and info.enabled and not info.error
+                and entry["plugin"] == name and entry["fn"] is SCREENS.get(name)):
+            return entry["fn"]
+        return None
 
     def _load_one(self, path: Path) -> None:
         name = path.name
@@ -256,8 +354,13 @@ class Registry:
                 info.enabled = enabled
             except Exception as e:
                 info.error = f"bad plugin.yaml: {e}"
+                info.enabled = False
+                self.plugins[name] = info
+                return
         # A manifest can ship disabled; the user's own toggle wins over it.
         state = load_state()
+        if name in state.get("enabled", []):
+            info.enabled = True
         if name in state.get("disabled", []):
             info.enabled = False
         self.plugins[name] = info
@@ -310,6 +413,7 @@ class Registry:
         return [
             {"name": p.name, "version": p.version, "description": p.description,
              "author": p.author, "enabled": p.enabled, "error": p.error,
+             "data_only": p.data_only,
              "path": p.path, "provides": p.provides,
              "config_schema": p.config_schema,
              "config": self.resolved_config(p.name, p.config_schema)}

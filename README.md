@@ -124,6 +124,13 @@ Two deliberate asymmetries:
 
 ## Plugins
 
+For issue #1, see the [optional crowd attention screen](examples/crowd-attention/README.md).
+It reads local snapshots and starts disabled. The chain view can only run reviewed readers.
+Use the separate data-only scanner directory for this installation.
+
+The following Python plugin directories are for trusted code only. Plugins run in the desk
+process. Keep credentials out of plugin settings and review plugins before installation.
+
 Drop a directory with `plugin.yaml` and `__init__.py` into `plugins/` or
 `~/.alpaca-desk/plugins/`:
 
@@ -131,7 +138,7 @@ Drop a directory with `plugin.yaml` and `__init__.py` into `plugins/` or
 def register(ctx):
     ctx.register_risk_rule(my_rule)          # veto orders pre-submit
     ctx.register_strategy(my_strategy)       # extend the catalog
-    ctx.register_scanner("name", my_scan)    # a chain screen
+    ctx.register_scanner("name", my_scan)    # metadata only for Python callbacks
     ctx.register_hook("on_order_submitted", fn)
     ctx.register_panel({...})
 ```

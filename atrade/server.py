@@ -7,10 +7,10 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict, StrictBool
 
 from . import chain as chain_mod
-from . import analytics, client, gates, killswitch, orders, plugins, strategies
+from . import attention, analytics, client, gates, killswitch, orders, plugins, strategies
 from .config import ConfigError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -370,9 +370,26 @@ def post_score(body: PreviewBody):
 def get_plugins():
     r = plugins.registry()
     return {"plugins": r.info(), "panels": r.panels,
-            "scanners": [{"name": k, **{x: y for x, y in v.items() if x != "fn"}}
+            "scanners": [{"name": k, "runnable": r.web_scanner(k) is not None,
+                          **{x: y for x, y in v.items() if x != "fn"}}
                          for k, v in r.scanners.items()],
             "risk_rules": [n for n, _ in r.risk_rules]}
+
+
+class ScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(max_length=7, pattern="^" + attention.SYMBOL.pattern + "$")
+
+
+@app.post("/api/scanners/{name}/run")
+def run_scanner(name: str, body: ScanRequest):
+    fn = plugins.registry().web_scanner(name)
+    if fn is None:
+        raise HTTPException(404, "Scanner unavailable")
+    try:
+        return JSONResponse(fn(body.symbol), headers={"Cache-Control": "no-store"})
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise HTTPException(503, "No valid snapshot for yesterday UTC. Refresh local data.") from None
 
 
 @app.post("/api/plugins/reload")
@@ -382,7 +399,7 @@ def post_plugins_reload():
 
 
 class PluginToggle(BaseModel):
-    enabled: bool
+    enabled: StrictBool
 
 
 class PluginConfig(BaseModel):
@@ -391,11 +408,13 @@ class PluginConfig(BaseModel):
 
 @app.post("/api/plugins/{name}/enabled")
 def post_plugin_enabled(name: str, body: PluginToggle):
-    if name not in plugins.registry().plugins:
-        raise HTTPException(404, f"no plugin named '{name}'")
-    plugins.set_enabled(name, body.enabled)
-    r = plugins.REGISTRY.load(reload=True)
-    return {"name": name, "enabled": body.enabled,
+    try:
+        r = plugins.registry().toggle(name, body.enabled)
+    except KeyError:
+        raise HTTPException(404, "Unknown plugin") from None
+    if name not in r.plugins:
+        raise HTTPException(404, "Plugin removed")
+    return {"name": name, "enabled": r.plugins[name].enabled,
             "risk_rules_active": len(r.risk_rules), "plugins": r.info()}
 
 

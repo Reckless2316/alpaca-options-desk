@@ -84,6 +84,15 @@
       <div class="chips" id="expChips"></div>
     </div>
 
+    <section id="chainScreens" hidden aria-label="Local scanners">
+      <div class="row">
+        <select id="scanSelect" aria-label="Scanner"></select>
+        <button type="button" class="btn sm" id="scanBtn">Scan selected ticker</button>
+        <span class="dim">Local data only · Spike at 20+ and 2× the prior five-day median</span>
+      </div>
+      <div id="screenResults" role="status" aria-live="polite"></div>
+    </section>
+
     <div class="chain-legend">
       <span><b class="up">CALLS</b> left</span><span><b class="down">PUTS</b> right</span>
       <span>shaded = in the money</span><span>click a cell to assign it to the highlighted leg slot</span>

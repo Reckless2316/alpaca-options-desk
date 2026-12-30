@@ -33,12 +33,12 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT.parent / (ROOT.name + "-public")
 
 # Never copied, whatever else happens.
-EXCLUDE_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache",
+EXCLUDE_DIRS = {"attention", ".git", ".venv", "venv", "__pycache__", ".pytest_cache",
                 ".ruff_cache", ".idea", ".vscode", "node_modules",
                 # personal, machine-specific notes — excluded by path so no
                 # scrub-rule bug can ever leak them
                 "private"}
-EXCLUDE_FILES = {".env", ".env.local", ".env.production", "gates.json",
+EXCLUDE_FILES = {"plugins.json", ".env", ".env.local", ".env.production", "gates.json",
                  "killswitch.json", "auth.json", ".netrc"}
 EXCLUDE_GLOBS = ("*.key", "*.pem", "*.p12", "*.pfx", "*.sqlite", "*.db",
                  "*.log", "*.pyc", ".env.*")

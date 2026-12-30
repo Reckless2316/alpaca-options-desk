@@ -174,6 +174,8 @@ async function boot() {
     if (b.dataset.view === 'plugins') loadPlugins();
   });
 
+  loadPlugins();
+  $('#symIn').addEventListener('input', clearScreen);
   $('#refreshBtn').onclick = refreshAll;
   attachAutocomplete({
     input: '#symIn', list: '#symList',
@@ -341,6 +343,7 @@ async function loadClock() {
 }
 
 async function loadSymbol() {
+  clearScreen();
   $('#chainSpin').innerHTML = '<span class="spin"></span>';
   try {
     S.expirations = await api(`/api/expirations?symbol=${S.symbol}`);
@@ -1378,30 +1381,111 @@ async function doKill() {
 }
 
 // --------------------------------------------------------------- plugins --
+let screenRevision = 0;
+let pluginRevision = 0;
+
+function clearScreen() {
+  ++screenRevision;
+  $('#screenResults').replaceChildren();
+  $('#scanBtn').disabled = false;
+}
+
+function showScreen(result) {
+  const box = $('#screenResults');
+  const demo = result.source === 'demo';
+  const metric = result.metric === 'unique_authors' ? 'distinct authors' : 'mentions';
+  const status = result.spike == null ? 'No baseline' : result.spike ? 'Attention spike' : 'No spike';
+  const origin = demo ? 'DEMO · synthetic' : result.source === 'assetfeed' ? 'AssetFeed' : 'Local import';
+  const title = el('strong', demo ? 'demo-label' : '', origin + ' · ' + result.symbol);
+  const mood = result.mood == null ? 'unavailable' : result.mood + '/100';
+  const ratio = result.ratio == null ? '—' : fmt(result.ratio, 2) + '×';
+  box.replaceChildren(title, el('span', 'pill', status),
+    el('span', 'mono', result.count + ' ' + metric + ' · ' + ratio),
+    el('span', 'dim', '5-day median ' + result.baseline),
+    el('span', '', 'Mood ' + mood),
+    el('span', 'dim', result.as_of + ' UTC'));
+}
+
+async function scanLocal() {
+  clearScreen();
+  const revision = screenRevision;
+  const symbol = S.symbol;
+  if ($('#symIn').value.trim().toUpperCase() !== symbol) {
+    $('#screenResults').textContent = 'Select the ticker or press Enter before scanning.';
+    return;
+  }
+  const name = $('#scanSelect').value;
+  const box = $('#screenResults');
+  $('#scanBtn').disabled = true;
+  box.textContent = 'Reading local snapshot…';
+  try {
+    const result = await api('/api/scanners/' + encodeURIComponent(name) + '/run',
+      {method: 'POST', body: {symbol}});
+    if (revision !== screenRevision || symbol !== S.symbol) return;
+    if (result.symbol !== symbol) throw new Error('Ticker mismatch');
+    showScreen(result);
+  } catch (e) {
+    if (revision === screenRevision) box.textContent = symbol + ' · ' + e.message;
+  } finally {
+    if (revision === screenRevision) $('#scanBtn').disabled = false;
+  }
+}
+
+function setScreens(data) {
+  clearScreen();
+  const select = $('#scanSelect');
+  select.replaceChildren();
+  for (const item of data.scanners) {
+    if (!item.runnable || !data.panels.some(p => p.type === 'attention-v1' &&
+        p.scanner === item.name && p.plugin === item.plugin)) continue;
+    select.add(new Option(item.name.replaceAll('-', ' '), item.name));
+  }
+  $('#chainScreens').hidden = !select.options.length;
+  select.onchange = clearScreen;
+  $('#scanBtn').onclick = scanLocal;
+}
+
 async function loadPlugins() {
+  const revision = ++pluginRevision;
   const box = $('#plugBox');
   try {
     const d = await api('/api/plugins');
-    $('#plugCount').textContent = d.plugins.length ? `(${d.plugins.length})` : '';
-    if (!d.plugins.length) {
-      box.innerHTML = `<div class="empty">No plugins installed.<br><br>
-        Drop a directory with <span class="mono">plugin.yaml</span> and
-        <span class="mono">__init__.py</span> into
-        <span class="mono">plugins/</span> or <span class="mono">~/.alpaca-desk/plugins/</span>.</div>`;
-      return;
+    if (revision !== pluginRevision) return;
+    setScreens(d);
+    $('#plugCount').textContent = d.plugins.length ? '(' + d.plugins.length + ')' : '';
+    box.replaceChildren();
+    if (!d.plugins.length) box.append(el('div', 'empty', 'No plugins installed.'));
+    for (const p of d.plugins) {
+      const card = el('div', 'plug');
+      const title = el('h4', '', p.name);
+      title.append(el('span', 'pill', 'v' + p.version));
+      if (!p.enabled) title.append(el('span', 'pill', 'disabled'));
+      if (p.data_only && !p.error) {
+        const toggle = el('button', 'btn sm', p.enabled ? 'Disable scanner' : 'Enable scanner');
+        toggle.onclick = async () => {
+          toggle.disabled = true;
+          try {
+            await api('/api/plugins/' + encodeURIComponent(p.name) + '/enabled',
+              {method: 'POST', body: {enabled: !p.enabled}});
+            await loadPlugins();
+          } catch (e) { toast(e.message, 'err'); toggle.disabled = false; }
+        };
+        title.append(toggle);
+      }
+      card.append(title, el('div', 'dim', p.description));
+      if (p.error) card.append(el('div', 'err-box', p.error));
+      const provides = el('div', 'prov');
+      for (const [key, values] of Object.entries(p.provides || {})) {
+        for (const v of values) provides.append(el('span', 'pill', key.replaceAll('_', ' ') + ': ' + v));
+      }
+      card.append(provides, el('small', 'dim mono', p.path));
+      box.append(card);
     }
-    box.innerHTML = '<div style="padding-top:12px"></div>' + d.plugins.map(p => `
-      <div class="plug">
-        <h4>${p.name} <span class="pill">v${p.version}</span>
-          ${p.enabled ? '' : '<span class="pill" style="color:var(--dim)">disabled</span>'}
-          ${p.error ? `<span class="pill" style="color:var(--down);border-color:var(--down)">error</span>` : ''}</h4>
-        <div class="dim">${p.description || ''}</div>
-        ${p.error ? `<div class="err-box" style="margin-top:8px">${p.error}</div>` : ''}
-        <div class="prov">${Object.entries(p.provides || {}).flatMap(([k, v]) =>
-          v.map(i => `<span class="pill">${k.replace(/_/g, ' ')}: ${i}</span>`)).join('') || '<span class="dim">provides nothing</span>'}</div>
-        <div class="dim mono" style="font-size:10px;margin-top:8px">${p.path}</div>
-      </div>`).join('');
-  } catch (e) { box.innerHTML = `<div class="err-box">${e.message}</div>`; }
+  } catch (e) {
+    if (revision !== pluginRevision) return;
+    setScreens({scanners: []});
+    box.replaceChildren(el('div', 'err-box', e.message));
+  }
 }
 
 // ---------------------------------------------------------------- orders --

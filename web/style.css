@@ -317,3 +317,11 @@ td.pick { width: 30px; }
 .vtag.bad { background: #f8514918; color: var(--down); border: 1px solid #f8514944; }
 .meter { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 5px; }
 .meter > i { display: block; height: 100%; background: var(--accent); }
+
+#chainScreens { margin: 0 14px 12px; padding: 12px; border: 1px solid var(--line);
+  border-radius: var(--r); background: var(--panel-2); }
+#chainScreens .row, #screenResults { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+#screenResults:not(:empty) { margin-top: 10px; }
+#screenResults .demo-label { color: var(--warn); }
+#scanSelect { text-transform: capitalize; }
+#plugBox { padding-top: 12px; overflow-wrap: anywhere; }
